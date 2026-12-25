@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "atom-cavity"
-version = "1.0.0"
+version = "1.1.0"
 description = "Master-equation simulation of N three-level atoms coupled to a driven optical cavity"
 readme = "README.md"
 requires-python = ">=3.10"

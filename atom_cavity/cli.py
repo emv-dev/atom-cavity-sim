@@ -1,10 +1,11 @@
-"""Command line interface: one run, or a parallel sweep over detuning.
+"""Command line interface: one run, or a parallel sweep over the drive detuning.
+
+All rates are in units of the cavity decay rate kappa, and times in 1/kappa.
 
 Examples::
 
-    atom-cavity run --detuning 0 -o result.csv
-    atom-cavity sweep --detuning-range -1 1 21 -N 4 --scale 1 --kappa 1 \\
-        --gamma 0.36 -g 3.7 --omega 10 --drive 0.1 -o sweep.csv --workers 4 --plot
+    atom-cavity run --detuning 0 -N 2 -o run.csv
+    atom-cavity sweep --detuning-range -12 1 131 -N 4 --spin y -o sweep.csv --plot
 """
 
 from __future__ import annotations
@@ -19,85 +20,86 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .simulation import (
-    ETA,
-    GAMMA_SI,
-    KAPPA_SI,
-    LAMBDA_SI,
-    OMEGA_SI,
-    Parameters,
-    coupling_from_cooperativity,
-    simulate,
-)
+from .simulation import Parameters, Result, coupling_from_cooperativity, simulate
+
+DEFAULTS = Parameters()
 
 
-def _add_physics_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("-N", "--atoms", type=int, default=3, help="number of atoms (default: 3)")
-    parser.add_argument("--gamma", type=float, default=GAMMA_SI, help="spontaneous emission rate")
-    parser.add_argument("--kappa", type=float, default=KAPPA_SI, help="cavity decay rate")
-    parser.add_argument(
-        "--eta",
-        type=float,
-        default=ETA,
-        help="single-atom cooperativity, used to set g when -g is not given (default: 20)",
+def _add_model_args(parser: argparse.ArgumentParser) -> None:
+    model = parser.add_argument_group("model (rates in units of kappa)")
+    model.add_argument(
+        "-N", "--atoms", type=int, default=DEFAULTS.n_atoms, help="number of atoms (default: %(default)s)"
     )
-    parser.add_argument("-g", type=float, default=None, help="atom-cavity coupling (overrides --eta)")
-    parser.add_argument("--omega", type=float, default=OMEGA_SI, help="frequency of the coupling modulation")
-    parser.add_argument("--drive", type=float, default=LAMBDA_SI, help="cavity drive strength Lambda")
-    parser.add_argument(
-        "--scale",
-        type=float,
-        default=KAPPA_SI,
-        help="all rates are divided by this; use --scale 1 to give rates in units of kappa",
+    coupling = model.add_mutually_exclusive_group()
+    coupling.add_argument("-g", type=float, help=f"atom-cavity coupling (default: {DEFAULTS.g})")
+    coupling.add_argument(
+        "--cooperativity", type=float, help="set g from the cooperativity C = 4 g^2 / (kappa gamma)"
     )
-    parser.add_argument("-T", "--duration", type=float, default=60, help="simulation length (default: 60)")
-    parser.add_argument(
+    model.add_argument(
+        "--gamma", type=float, default=DEFAULTS.gamma, help="atomic decay rate (default: %(default)s)"
+    )
+    model.add_argument(
+        "--omega",
+        type=float,
+        default=DEFAULTS.omega,
+        help="coupling rotation frequency (default: %(default)s)",
+    )
+    model.add_argument(
+        "--drive", type=float, default=DEFAULTS.drive, help="cavity drive strength (default: %(default)s)"
+    )
+    model.add_argument(
         "--spin",
-        default="y",
-        help="initial spin state: one letter for all atoms or one per atom, from u, d, x, y (default: y)",
+        default=DEFAULTS.spin_state,
+        help="spin state: one letter for all atoms or one per atom (u, d, x, y; default: %(default)s)",
+    )
+    model.add_argument(
+        "-T",
+        "--duration",
+        type=float,
+        default=DEFAULTS.duration,
+        help="simulated time in 1/kappa (default: %(default).3g)",
     )
     parser.add_argument("-o", "--output", type=Path, required=True, help="CSV file to append results to")
 
 
-def _params_from_args(args: argparse.Namespace, detuning: float) -> Parameters:
-    g = args.g if args.g is not None else coupling_from_cooperativity(args.eta, args.gamma, args.kappa)
+def _parameters(args: argparse.Namespace, detuning: float) -> Parameters:
+    if args.cooperativity is not None:
+        g = coupling_from_cooperativity(args.cooperativity, args.gamma)
+    else:
+        g = DEFAULTS.g if args.g is None else args.g
     return Parameters(
         n_atoms=args.atoms,
-        detuning=detuning,
-        gamma=args.gamma,
-        kappa=args.kappa,
         g=g,
+        gamma=args.gamma,
         omega=args.omega,
         drive=args.drive,
-        scale=args.scale,
+        detuning=detuning,
         duration=args.duration,
         spin_state=args.spin,
     )
 
 
-def append_rows(path: Path, rows: list[dict]) -> pd.DataFrame:
-    """Append result rows to a CSV, creating it if needed, and return the whole table."""
-    new = pd.DataFrame(rows)
+def append_rows(path: Path, results: list[Result]) -> pd.DataFrame:
+    """Append results to a CSV, creating it if needed, and return the whole table."""
+    table = pd.DataFrame([r.to_row() for r in results])
     if path.exists():
-        new = pd.concat([pd.read_csv(path), new], ignore_index=True)
+        table = pd.concat([pd.read_csv(path), table], ignore_index=True)
     path.parent.mkdir(parents=True, exist_ok=True)
-    new.to_csv(path, index=False)
-    return new
+    table.to_csv(path, index=False)
+    return table
 
 
 def plot_sweep(table: pd.DataFrame, path: Path) -> None:
+    """Photon number against detuning, one line per (atom number, spin state)."""
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    table = table.sort_values("detuning")
     fig, ax = plt.subplots(figsize=(6, 3.5))
-    for (n, spin), group in table.groupby(["N", "spin_state"]):
-        ax.plot(
-            group["detuning"], group["intracavity_photon_number"], "o-", ms=3, label=f"N={n}, spin {spin}"
-        )
-    ax.set_xlabel(r"drive detuning $\delta$ / $\kappa$")
+    for (n_atoms, spin), group in table.sort_values("detuning").groupby(["n_atoms", "spin_state"]):
+        ax.plot(group["detuning"], group["photon_number"], "o-", ms=3, label=f"N = {n_atoms}, spin {spin}")
+    ax.set_xlabel(r"drive detuning $\delta/\kappa$")
     ax.set_ylabel(r"intracavity photons $\langle a^\dagger a \rangle$")
     ax.legend(frameon=False)
     fig.tight_layout()
@@ -106,28 +108,27 @@ def plot_sweep(table: pd.DataFrame, path: Path) -> None:
 
 
 def cmd_run(args: argparse.Namespace) -> None:
-    result = simulate(_params_from_args(args, args.detuning))
+    result = simulate(_parameters(args, args.detuning))
     append_rows(args.output, [result])
-    print(f"photon number {result['intracavity_photon_number']:.6g} -> {args.output}")
+    print(f"photon number {result.photon_number:.6g} -> {args.output}")
 
 
 def cmd_sweep(args: argparse.Namespace) -> None:
     start, stop, num = args.detuning_range
-    detunings = np.linspace(start, stop, int(num)) * args.scale
-    base = _params_from_args(args, 0.0)
-    jobs = [replace(base, detuning=float(d)) for d in detunings]
+    base = _parameters(args, 0.0)
+    jobs = [replace(base, detuning=float(d)) for d in np.linspace(start, stop, int(num))]
 
     print(f"Running {len(jobs)} simulations on {args.workers} workers...")
     began = time.time()
-    rows = []
+    results = []
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         futures = [pool.submit(simulate, job) for job in jobs]
         for done, future in enumerate(as_completed(futures), 1):
-            rows.append(future.result())
+            results.append(future.result())
             print(f"  {done}/{len(jobs)} done ({time.time() - began:.0f}s)")
 
-    table = append_rows(args.output, rows)
-    print(f"Saved {len(rows)} rows to {args.output}")
+    table = append_rows(args.output, results)
+    print(f"Saved {len(results)} rows to {args.output}")
     if args.plot:
         figure = args.output.with_suffix(".png")
         plot_sweep(table, figure)
@@ -135,14 +136,18 @@ def cmd_sweep(args: argparse.Namespace) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="atom-cavity", description="Atom-cavity master equation simulator")
+    parser = argparse.ArgumentParser(
+        prog="atom-cavity",
+        description="Master-equation simulation of N three-level atoms in a driven cavity. "
+        "Rates are in units of the cavity decay rate kappa.",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     run = sub.add_parser("run", help="simulate one detuning")
     run.add_argument(
-        "-d", "--detuning", type=float, required=True, help="drive detuning (same units as rates)"
+        "-d", "--detuning", type=float, required=True, help="drive detuning from the cavity, in kappa"
     )
-    _add_physics_args(run)
+    _add_model_args(run)
     run.set_defaults(func=cmd_run)
 
     sweep = sub.add_parser("sweep", help="simulate a range of detunings in parallel")
@@ -152,11 +157,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         metavar=("START", "STOP", "NUM"),
         required=True,
-        help="detunings in units of --scale, as for numpy.linspace",
+        help="detunings in kappa, as for numpy.linspace",
     )
-    sweep.add_argument("--workers", type=int, default=os.cpu_count(), help="parallel processes")
-    sweep.add_argument("--plot", action="store_true", help="also save photon number vs detuning as PNG")
-    _add_physics_args(sweep)
+    sweep.add_argument(
+        "--workers", type=int, default=os.cpu_count(), help="parallel processes (default: all cores)"
+    )
+    sweep.add_argument("--plot", action="store_true", help="also save photon number vs detuning as a PNG")
+    _add_model_args(sweep)
     sweep.set_defaults(func=cmd_sweep)
     return parser
 
