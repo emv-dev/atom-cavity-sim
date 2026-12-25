@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "atom-cavity"
+version = "1.0.0"
+description = "Master-equation simulation of N three-level atoms coupled to a driven optical cavity"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Enrique Mendez" }]
+dependencies = ["qutip>=5.0", "numpy>=1.24", "pandas>=2.0", "matplotlib>=3.7"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[project.scripts]
+atom-cavity = "atom_cavity.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["atom_cavity"]
+
+[tool.ruff]
+line-length = 110
+extend-exclude = ["notebooks"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "C4"]
